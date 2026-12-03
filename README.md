@@ -9,7 +9,7 @@ A Claude Code mod that moves Claude's questions and decisions out of the chat an
 Needs Claude Code 2.1.318 or later. At the prompt of a Claude Code session in a terminal:
 
 ```
-/plugin marketplace add AaronMachin/claude-decisions
+/plugin marketplace add a-machin/claude-decisions
 /plugin install decisions@claude-decisions
 ```
 
