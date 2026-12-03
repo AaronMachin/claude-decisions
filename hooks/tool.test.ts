@@ -129,10 +129,10 @@ test('the description fits in what reaches Claude and carries the rules', () => 
   expect(ADD_DESCRIPTION).toMatch(/recommendation/)
 })
 
-test('both tools are registered with their schemas, not deferred', async () => {
+test('every tool is registered with its schema, not deferred', async () => {
   const registered: any[] = []
   await registerTools({ tool: { register: async (spec: any) => void registered.push(spec) } })
-  expect(registered.map(s => s.name)).toEqual(['decisions_add', 'decisions_list', 'decisions_update', 'decisions_answer', 'decisions_session'])
+  expect(registered.map(s => s.name)).toEqual(['decisions_add', 'decisions_list', 'decisions_update', 'decisions_answer', 'decisions_session', 'decisions_search', 'decisions_get', 'decisions_related'])
   expect(registered.every(s => s.isDeferred === false)).toBe(true)
   expect(registered[0].inputSchema.required).toEqual(['kind', 'title', 'scenario'])
 })
@@ -491,4 +491,36 @@ test('the ↻ line of an update and a chat answer are marked as seen by the main
   expect((await readAll($)).decisions[0]!.thread.at(-1)).toMatchObject({ text: '↻ Recommendation moved to 2', seenByMain: true })
   await answerDecision($, { id: 'd1', option: 1, quote: 'root is fine' })
   expect((await readAll($)).decisions[0]!.thread.at(-1)).toMatchObject({ who: 'person', seenByMain: true })
+})
+
+// Supersedes (spec 11): a decision that replaces an earlier one says so, and the earlier one is marked.
+
+test('supersedes marks the earlier decision superseded, with a line saying what replaced it', async () => {
+  const $ = fake()
+  await addDecision($, GOOD)
+  const added = await addDecision($, { ...GOOD, title: 'Where the config file lives now', supersedes: 'd1' })
+  expect(added).toEqual({ result: 'Added d2 to the pane. 1 open.' })
+  const { decisions } = await readAll($)
+  const old = decisions.find(d => d.id === 'd1')!
+  expect(old.state).toBe('superseded')
+  expect(old.supersededBy).toBe('d2')
+  expect(old.thread.at(-1)?.text).toBe('Replaced by d2, Where the config file lives now.')
+  expect(decisions.find(d => d.id === 'd2')?.supersedes).toBe('d1')
+})
+
+test('supersedes is refused for an unknown id, one already superseded or withdrawn, and another session\'s', async () => {
+  const $ = fake()
+  expect(await addDecision($, { ...GOOD, supersedes: 'd9' })).toEqual({ deny: 'decisions_add refused: supersedes d9: no such decision in this session.' })
+  const first = await create($, { kind: 'choice', title: 't', scenario: 's', options: [{ id: 1, label: 'a' }], sources: [], dependsOn: [] })
+  await write($, { ...first, state: 'withdrawn' })
+  expect(await addDecision($, { ...GOOD, supersedes: first.id })).toEqual({ deny: `decisions_add refused: supersedes ${first.id}: it is already withdrawn.` })
+  const other = await create($, { kind: 'choice', title: 't', scenario: 's', options: [{ id: 1, label: 'a' }], sources: [], dependsOn: [] })
+  await write($, { ...other, session: 'session-2' })
+  expect(await addDecision($, { ...GOOD, supersedes: other.id })).toEqual({ deny: `decisions_add refused: supersedes ${other.id}: no such decision in this session.` })
+  expect((await readAll($)).decisions).toHaveLength(1)
+})
+
+test('the add schema offers supersedes, and the description names it', () => {
+  expect((ADD_INPUT_SCHEMA.properties as any).supersedes.type).toBe('string')
+  expect(ADD_DESCRIPTION).toMatch(/supersedes/)
 })

@@ -177,6 +177,9 @@ export async function answerAskUserQuestion(
   }
 }
 
+/** The note's first line, and the whole note before spec 11: a conversation holding it already has a note. */
+const NOTE_LEAD = 'The decisions mod is on: put questions in the decisions pane with decisions_add, and call decisions_list first.'
+
 /** The short form of the rules, for the system prompt. Built once, so every call returns the same text. */
 export const RULES_TEXT = [
   'The decisions mod is on. Put every question, decision, assumption, go-ahead and review finding for the person in the decisions pane with decisions_add, never as a list or a question in chat, and never with AskUserQuestion.',
@@ -184,7 +187,15 @@ export const RULES_TEXT = [
   'Give every decision a concrete scenario and a recommendation with its reason, and a plain title; a finding\'s title starts with the area it is about.',
   'Call decisions_list at the start of a conversation and after /compact or /clear, and never ask again what is already open, answered or parked.',
   'Only the main session adds decisions: a subagent reports to the main session, which adds them.',
+  'Before adding a decision, check with decisions_search that an earlier session has not already settled it; decisions_related shows what depends on one.',
 ].join('\n')
+
+/**
+ * Appended to the conversation at session start, after /clear and after a compaction. It carries the rules too
+ * (spec 11): another plugin can run before this one on prompt.compose and send the event on past it, and then the
+ * rules section never reaches Claude.
+ */
+export const NOTE = `${NOTE_LEAD}\n${RULES_TEXT}`
 
 type Section = { id: string; text: string; scope: 'shared' | 'session' }
 
@@ -213,15 +224,13 @@ export async function addContextBlock(
   }
 }
 
-export const NOTE =
-  'The decisions mod is on: put questions in the decisions pane with decisions_add, and call decisions_list first.'
 
 const asNote = { message: { type: 'user', content: [{ type: 'text', text: NOTE }] } }
 
 async function holdsNote($: any): Promise<boolean> {
   const messages: Message[] = await $.session.messages()
 
-  return messages.some(m => m.role === 'user' && m.text.includes(NOTE))
+  return messages.some(m => m.role === 'user' && m.text.includes(NOTE_LEAD))
 }
 
 let isNoteDue = false

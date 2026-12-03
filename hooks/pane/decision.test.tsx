@@ -25,6 +25,10 @@ import {
   pressOption,
   ringBackLater,
   cancelHeldDigit,
+  dropWanted,
+  focusLater,
+  focusTo,
+  landWanted,
   setView,
   unparkDecision,
 } from './decision'
@@ -1767,4 +1771,148 @@ test('the ring is put back on the stop the view has it on when the put-back fire
   fires.shift()!()
   await settle()
   expect(focused).toEqual(['opt:2'])
+})
+
+// The ring follows the draw (spec 11): a key that isn't drawn yet is tried again, not dropped after 80ms.
+
+/** A fake `$` whose focus is refused until a key is drawn, and whose timers run only when a test fires them. */
+function ringFake() {
+  const values = new Map<string, { value: unknown; version: number }>()
+  const timers: (() => void)[] = []
+  const drawn = new Set<string>()
+  const focused: string[] = []
+  const $ = {
+    state: {
+      get: async (ref: { key: string }) => values.get(ref.key) ?? { value: undefined, version: 0 },
+      set: async (ref: { key: string }, value: unknown) => {
+        const version = (values.get(ref.key)?.version ?? 0) + 1
+        values.set(ref.key, { value, version })
+        return { isSet: true, version }
+      },
+    },
+    clock: { after: (_ms: number, fn: () => void) => void timers.push(fn) },
+    ui: {
+      focus: async ({ key }: { key: string }) => {
+        if (!drawn.has(key)) {
+          return { deny: 'no element of its own is drawn under that key' }
+        }
+        focused.push(key)
+        return {}
+      },
+    },
+  }
+  /** Runs the timers due now, and lets their promises settle. */
+  const fire = async () => {
+    const due = timers.splice(0)
+    for (const fn of due) {
+      fn()
+    }
+    for (let i = 0; i < 20; i++) {
+      await Promise.resolve()
+    }
+  }
+
+  return { $, timers, drawn, focused, fire }
+}
+
+test('a ring move refused because the key is not drawn yet lands once a later try finds it', async () => {
+  dropWanted()
+  const f = ringFake()
+  focusLater(f.$, 'row:d2')
+  await f.fire()
+  expect(f.focused).toEqual([])
+  expect(f.timers.length).toBe(1)
+  f.drawn.add('row:d2')
+  await f.fire()
+  expect(f.focused).toEqual(['row:d2'])
+  await f.fire()
+  expect(f.timers.length).toBe(0)
+})
+
+test('a draw finishing tries the wanted key straight away', async () => {
+  dropWanted()
+  const f = ringFake()
+  focusLater(f.$, 'opt:1')
+  await f.fire()
+  f.drawn.add('opt:1')
+  await landWanted(f.$)
+  expect(f.focused).toEqual(['opt:1'])
+})
+
+test('a newer ring move replaces the one still waiting', async () => {
+  dropWanted()
+  const f = ringFake()
+  focusLater(f.$, 'row:d2')
+  focusLater(f.$, 'confirm')
+  f.drawn.add('row:d2')
+  f.drawn.add('confirm')
+  await f.fire()
+  await f.fire()
+  expect(f.focused).toEqual(['confirm'])
+})
+
+test("a move the person makes drops the one waiting, so it can't pull the ring back later", async () => {
+  dropWanted()
+  const f = ringFake()
+  focusLater(f.$, 'row:d2')
+  await f.fire()
+  dropWanted()
+  f.drawn.add('row:d2')
+  await f.fire()
+  await landWanted(f.$)
+  expect(f.focused).toEqual([])
+})
+
+test('a key that never gets drawn is given up on after about two seconds of tries', async () => {
+  dropWanted()
+  const f = ringFake()
+  focusLater(f.$, 'row:gone')
+  for (let i = 0; i < 40 && f.timers.length > 0; i++) {
+    await f.fire()
+  }
+  expect(f.timers.length).toBe(0)
+  f.drawn.add('row:gone')
+  await landWanted(f.$)
+  expect(f.focused).toEqual([])
+})
+
+test('a wanted key is dropped once the pane has moved to another screen', async () => {
+  dropWanted()
+  const f = ringFake()
+  await setView(f.$, v => ({ ...v, screen: 'list' }))
+  focusLater(f.$, 'opt:1')
+  await f.fire()
+  await setView(f.$, v => ({ ...v, screen: 'decision', decisionId: 'd3' }))
+  f.drawn.add('opt:1')
+  await f.fire()
+  expect(f.focused).toEqual([])
+})
+
+test('a key worked out at each try follows what is drawn by then, and an empty answer stops trying', async () => {
+  dropWanted()
+  const f = ringFake()
+  let first: string | undefined = 'row:d1'
+  focusLater(f.$, async () => first)
+  await f.fire()
+  first = 'row:d2'
+  f.drawn.add('row:d2')
+  await f.fire()
+  expect(f.focused).toEqual(['row:d2'])
+  first = undefined
+  focusLater(f.$, async () => first)
+  await f.fire()
+  expect(f.timers.length).toBe(0)
+})
+
+test('moving the ring anywhere else, even from the mod, drops a move still waiting', async () => {
+  dropWanted()
+  const f = ringFake()
+  focusLater(f.$, 'opt:1')
+  await f.fire()
+  f.drawn.add('opt:2')
+  f.drawn.add('opt:1')
+  await focusTo(f.$, 'opt:2')
+  await f.fire()
+  await landWanted(f.$)
+  expect(f.focused).toEqual(['opt:2'])
 })

@@ -8,10 +8,11 @@ import { configureFocusKey } from './focus-key'
 import { changed, followFocus, isTabKey, openFocused, openForNewDecision, refreshStatus, renderPane } from './pane/render'
 import { configure, onTurnComplete, onTurnStart } from './discuss'
 import { addContextBlock, addRulesSection, answerAskUserQuestion, noteAtSessionStart, noteOnSubmit, nudgeAfterTurn, onCompact, refuseSubagent } from './integrate'
-import { PANE_ID, readView } from './pane/decision'
+import { PANE_ID, dropWanted, isLanding, readView } from './pane/decision'
 import { startProblem } from './problem'
 import { dropRefresh } from './pane/session-tab'
 import { SESSION_TOOL, addCapturedLinks, captureLinks, carryOver, sessionTool } from './session'
+import { READ_TOOLS, readTool } from './search'
 import { ADD_TOOL, ANSWER_TOOL, LIST_TOOL, UPDATE_TOOL, addDecision, answerDecision, listDecisions, registerTools, updateDecision } from './tool'
 
 const adoptedFor = new Set<string>()
@@ -74,6 +75,10 @@ export const register: Register = (on, options) => {
   }).catch(() => ({ deny: 'decisions_add failed: the decisions could not be read or written. Say so in chat instead of retrying.' }))
 
   on('tool.call', { tool: LIST_TOOL }, $ => listDecisions($)).catch(() => ({ deny: 'decisions_list failed: the decisions could not be read.' }))
+
+  // Read-only, so a subagent may search too (spec 11). One matcher for the three: the API's own list of tool names
+  // is written when the mod loads, so it can lag behind tools the mod has just added.
+  on('tool.call', { tool: READ_TOOLS }, ($, e) => readTool($, e as any)).catch(() => ({ deny: 'The decisions could not be read.' }))
 
   on('tool.call', { tool: UPDATE_TOOL }, async ($, e) => {
     const refused = refuseSubagent(e)
@@ -212,6 +217,7 @@ export const register: Register = (on, options) => {
     if (target === undefined) {
       return next(e)
     }
+    dropWanted()
     const moved = await $.ui.focus({ requestId: PANE_ID, key: target }).catch(() => ({ deny: 'failed' }))
     if (moved.deny !== undefined) {
       return next(e)
@@ -227,6 +233,10 @@ export const register: Register = (on, options) => {
     }
     if (e.origin.kind === 'person' && isTabKey(e.element)) {
       return {}
+    }
+    if (!isLanding(e.element)) {
+      // The ring is moving somewhere else: a move still waiting for a draw mustn't pull it back.
+      dropWanted()
     }
     const { stops, isScrolling, screen } = drawnStops()
     const view = await readView($)

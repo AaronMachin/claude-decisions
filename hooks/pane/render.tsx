@@ -4,7 +4,7 @@ import type { PaneView } from '../../types'
 import { notePaneFocus } from '../band'
 import { sendTicked, readyDecisions } from '../send'
 import { readAll } from '../store'
-import { DecisionView, INITIAL_VIEW, PANE_ID, cancelHeldDigit, focusLater, focusTo, openingOption, readView, setView } from './decision'
+import { DecisionView, INITIAL_VIEW, PANE_ID, cancelHeldDigit, focusLater, landWanted, openingOption, readView, setView } from './decision'
 import { Header, isCompact } from './look'
 import { ThreadView } from './thread'
 import type { Tab } from './list'
@@ -91,9 +91,7 @@ export async function followFocus($: any, element: string | undefined): Promise<
  * the engine picks. Put it on the first row of the open tab once the list is drawn.
  */
 export function leaveToList($: any): void {
-  $.clock.after(80, () => {
-    void focusFirstRow($)
-  })
+  focusLater($, () => firstRowKey($))
 }
 
 /**
@@ -137,12 +135,10 @@ async function sendRefresh($: any): Promise<void> {
   }
 }
 
-async function focusFirstRow($: any): Promise<void> {
+async function firstRowKey($: any): Promise<string | undefined> {
   const tabs = tabsFor((await readAll($)).decisions)
-  const key = listFirstKey(tabs, {}, undefined, (await readSession($)) !== undefined)
-  if (key) {
-    await focusTo($, key)
-  }
+
+  return listFirstKey(tabs, {}, undefined, (await readSession($)) !== undefined)
 }
 
 async function confirm($: any, ids: string[]): Promise<void> {
@@ -175,6 +171,8 @@ export async function renderPane($: any, e: any): Promise<any> {
     return await drawPane($, e)
   } finally {
     endFieldPass()
+    // A ring move waiting for this draw's keys: try it once the tree is in.
+    $.clock.after(0, () => void landWanted($).catch(() => undefined))
   }
 }
 
