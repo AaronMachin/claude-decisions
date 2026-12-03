@@ -88,6 +88,7 @@ export async function pressDigit(
   if (result.option === undefined) {
     return undefined
   }
+  dropWanted()
   await $.ui.focus({ requestId: PANE_ID, key: `opt:${result.option}` })
 
   return result.option
@@ -104,6 +105,7 @@ export async function highlightRecommendation(
     return undefined
   }
   state.option = option
+  dropWanted()
   await $.ui.focus({ requestId: PANE_ID, key: `opt:${option}` })
 
   return option
@@ -291,6 +293,10 @@ export function setView($: any, change: (v: PaneView) => PaneView): Promise<unkn
 
 /** Moves the ring to a key and, once the engine says it moved, records it for the `›`. Returns whether it moved. */
 export async function focusTo($: any, key: string): Promise<boolean> {
+  if (key !== landingKey) {
+    // Any other move of the ring replaces one still waiting for a draw.
+    dropWanted()
+  }
   const moved = await $.ui.focus({ requestId: PANE_ID, key }).catch(() => ({ deny: 'failed' }))
   if (moved?.deny !== undefined) {
     return false
@@ -300,11 +306,87 @@ export async function focusTo($: any, key: string): Promise<boolean> {
   return true
 }
 
-/** Moves the ring to a key once the next draw has put it on screen. */
-export function focusLater($: any, key: string): void {
-  $.clock.after(80, () => {
-    void focusTo($, key)
-  })
+/**
+ * A ring move waiting for its key to be drawn (spec 11). A draw can take longer than any fixed wait, and the engine
+ * refuses a move to a key that isn't on screen yet, so the move is tried again after each draw of the pane and on a
+ * timer, until it lands or about two seconds have gone. `screen` is the view's screen and decision at the first try:
+ * once the pane has gone elsewhere the move no longer applies.
+ */
+type Wanted = { key: string | (() => Promise<string | undefined>); tries: number; screen?: string; isTrying?: boolean }
+
+let wanted: Wanted | undefined
+/** The key `landWanted` is moving the ring to right now, so its own move isn't taken for another one. */
+let landingKey: string | undefined
+
+const RING_FIRST_MS = 80
+const RING_RETRY_MS = 100
+const RING_TRIES = 20
+
+/** Forgets the waiting move: something else moved the ring, or a test starts afresh. */
+export function dropWanted(): void {
+  wanted = undefined
+}
+
+/** Whether a ring move to `element` is the waiting move landing, rather than another move. */
+export function isLanding(element: string | undefined): boolean {
+  return element !== undefined && element === landingKey
+}
+
+function screenOf(view: PaneView): string {
+  return `${view.screen}|${view.decisionId ?? ''}`
+}
+
+/** Tries the waiting move once; on a refusal, tries again later, until it runs out of tries. */
+export async function landWanted($: any): Promise<void> {
+  const w = wanted
+  if (w === undefined || w.isTrying) {
+    return
+  }
+  w.isTrying = true
+  try {
+    const screen = screenOf(await readView($))
+    w.screen ??= screen
+    if (w.screen !== screen) {
+      if (wanted === w) {
+        wanted = undefined
+      }
+      return
+    }
+    const key = typeof w.key === 'string' ? w.key : await w.key()
+    if (key === undefined) {
+      if (wanted === w) {
+        wanted = undefined
+      }
+      return
+    }
+    landingKey = key
+    let moved = false
+    try {
+      moved = await focusTo($, key)
+    } finally {
+      landingKey = undefined
+    }
+    if (wanted !== w) {
+      return
+    }
+    w.tries += 1
+    if (moved || w.tries >= RING_TRIES) {
+      wanted = undefined
+      return
+    }
+    $.clock.after(RING_RETRY_MS, () => void landWanted($).catch(() => undefined))
+  } finally {
+    w.isTrying = false
+  }
+}
+
+/**
+ * Moves the ring to a key once a draw has put it on screen. `key` may be a function, worked out at each try (the list's
+ * first row, say). A newer call replaces a waiting one.
+ */
+export function focusLater($: any, key: Wanted['key']): void {
+  wanted = { key, tries: 0 }
+  $.clock.after(RING_FIRST_MS, () => void landWanted($).catch(() => undefined))
 }
 
 /**
@@ -312,13 +394,10 @@ export function focusLater($: any, key: string): void {
  * pressed in between (`a` moving the ring to the recommendation) has the last word.
  */
 export function ringBackLater($: any, stops: string[]): void {
-  $.clock.after(80, () => {
-    void (async () => {
-      const ring = (await readView($)).ring
-      if (ring !== undefined && stops.includes(ring)) {
-        await focusTo($, ring)
-      }
-    })().catch(() => undefined)
+  focusLater($, async () => {
+    const ring = (await readView($)).ring
+
+    return ring !== undefined && stops.includes(ring) ? ring : undefined
   })
 }
 

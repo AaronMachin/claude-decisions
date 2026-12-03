@@ -1,5 +1,6 @@
 import { reopenDependents } from './dependents'
 import { SESSION_DESCRIPTION, SESSION_INPUT_SCHEMA } from './session'
+import { GET_DESCRIPTION, GET_INPUT_SCHEMA, RELATED_DESCRIPTION, RELATED_INPUT_SCHEMA, SEARCH_DESCRIPTION, SEARCH_INPUT_SCHEMA } from './search'
 import { fixedOptionsFor } from './kind-options'
 import { problemFields, validateProblem } from './problem'
 import { create, readAll, readOne, write } from './store'
@@ -26,7 +27,7 @@ title (required): a short plain sentence for someone who has not read the conver
 scenario (required): a concrete example of what happens today, for someone who was not in the conversation. Not "the lookup could be slow" but "run from a subfolder, it takes eight seconds walking up to the root".
 options (choice only, 1 to 12): each is { label, changes, pros, cons, notChosen }. label: a few words. changes: what it would take and what changes if chosen. Give every option pros and cons, and each one you don't recommend notChosen (why not), in short phrases, not paragraphs. Numbered from 1.
 recommendation (required for a choice): { option, reason }. option is the NUMBER of the option you would pick, and reason is why, in a sentence. Always give one, even when it is close.
-sources, dependsOn (ids such as "d2" that must be answered first) and blocks (in words, what cannot go on until this is answered) are optional.
+sources, dependsOn (ids to answer first, such as "d2"), blocks (what cannot go on until this is answered) and supersedes (the id this replaces) are optional.
 
 WHAT COMES BACK
 Answers do not come back through this tool: they arrive later as a prompt that carries each decision's id, the chosen option, any condition and any discussion you didn't see. Treat a condition as part of the answer; never assume an answer you were not given.
@@ -106,6 +107,11 @@ export const ADD_INPUT_SCHEMA = {
     },
     dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of decisions to answer first.' },
     blocks: { type: 'string', description: 'What cannot go on until this is answered, in words.' },
+    supersedes: {
+      type: 'string',
+      description:
+        'The id of an earlier decision of this session that this one replaces, such as "d4" when the person changed their mind. The earlier one is marked superseded. Find earlier decisions with decisions_search.',
+    },
   },
   required: ['kind', 'title', 'scenario'],
 }
@@ -496,16 +502,33 @@ export async function answerDecision($: StoreCtx, input: Record<string, any>): P
 const WAITING = ['open', 'live']
 
 /** Adds a decision. `onAdded` gets the decision as written. */
+/** Why `supersedes` can't name that decision, or undefined when it can. Only this session's, and only one still standing. */
+function supersedesRefusal(id: unknown, decisions: Decision[]): string | undefined {
+  if (id === undefined) {
+    return undefined
+  }
+  const d = decisions.find(x => x.id === id)
+  if (typeof id !== 'string' || d === undefined) {
+    return `decisions_add refused: supersedes ${String(id)}: no such decision in this session.`
+  }
+  if (d.state === 'superseded' || d.state === 'withdrawn') {
+    return `decisions_add refused: supersedes ${id}: it is already ${d.state}.`
+  }
+
+  return undefined
+}
+
 export async function addDecision(
   $: StoreCtx,
   input: Record<string, any>,
   onAdded?: (d: Decision) => void,
 ): Promise<{ result: string } | { deny: string }> {
   const { decisions } = await readAll($)
-  const reason = validateAdd(input, decisions.map(d => d.id))
+  const reason = validateAdd(input, decisions.map(d => d.id)) ?? supersedesRefusal(input.supersedes, decisions)
   if (reason !== undefined) {
     return { deny: reason }
   }
+  const replaced = decisions.find(d => d.id === input.supersedes)
   const kind: Kind = input.kind
   const isTask = input.isTask === true
   const fixed = fixedOptionsFor(kind, isTask)
@@ -531,9 +554,19 @@ export async function addDecision(
     dependsOn: input.dependsOn ?? [],
     ...(isBlank(input.blocks) ? {} : { blocks: input.blocks.trim() }),
     ...(isTask ? { isTask: true } : {}),
+    ...(replaced ? { supersedes: replaced.id } : {}),
   }, input.section ?? 'needs-you')
+  if (replaced) {
+    const at = new Date().toISOString()
+    await write($, {
+      ...replaced,
+      state: 'superseded',
+      supersededBy: made.id,
+      thread: [...replaced.thread, { who: 'claude', text: `Replaced by ${made.id}, ${made.title}.`, at }],
+    })
+  }
   onAdded?.(made)
-  const open = decisions.filter(d => WAITING.includes(d.state)).length + 1
+  const open = decisions.filter(d => WAITING.includes(d.state) && d.id !== replaced?.id).length + 1
 
   return { result: `Added ${made.id} to the pane. ${open} open.` }
 }
@@ -616,4 +649,7 @@ export async function registerTools($: { tool: { register: (spec: any) => Promis
     inputSchema: SESSION_INPUT_SCHEMA,
     isDeferred: false,
   })
+  await $.tool.register({ name: 'decisions_search', description: SEARCH_DESCRIPTION, inputSchema: SEARCH_INPUT_SCHEMA, isDeferred: false })
+  await $.tool.register({ name: 'decisions_get', description: GET_DESCRIPTION, inputSchema: GET_INPUT_SCHEMA, isDeferred: false })
+  await $.tool.register({ name: 'decisions_related', description: RELATED_DESCRIPTION, inputSchema: RELATED_INPUT_SCHEMA, isDeferred: false })
 }

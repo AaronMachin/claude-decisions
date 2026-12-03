@@ -316,3 +316,13 @@ test('whyQuestionsInChat names the rule that flagged the text', () => {
   expect(whyQuestionsInChat('Which would you prefer? I will wait.')).toBe('mid')
   expect(whyQuestionsInChat('Done. Want me to carry on?')).toBeUndefined()
 })
+
+test('the note carries the rules, names the search tools, and an older short note still counts as held (spec 11)', async () => {
+  for (const phrase of [...RULE_PHRASES, 'decisions_search', 'decisions_related']) {
+    expect(NOTE).toContain(phrase)
+  }
+  expect(RULES_TEXT).toContain('decisions_search')
+  const older = fakeSession([{ role: 'user', text: 'The decisions mod is on: put questions in the decisions pane with decisions_add, and call decisions_list first.' }])
+  await noteAtSessionStart(older.$)
+  expect(older.appended).toHaveLength(0)
+})

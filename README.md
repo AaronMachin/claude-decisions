@@ -135,17 +135,20 @@ Focus key only changes what the pane and the line above the prompt tell you to p
 
 | Tool | What Claude uses it for |
 | --- | --- |
-| `decisions_add` | Adds a decision: the title, a scenario, options with what each changes, their pros and cons and why each one not recommended wasn't, a recommendation with its reason, sources, and optionally a one-line problem |
+| `decisions_add` | Adds a decision: the title, a scenario, options with what each changes, their pros and cons and why each one not recommended wasn't, a recommendation with its reason, sources, optionally a one-line problem, and the earlier decision it replaces (`supersedes`), which is then marked superseded |
 | `decisions_update` | Revises a decision after a discussion: adds options, moves the recommendation, changes what it waits on or holds up, its section or its problem line. The earlier version is kept |
 | `decisions_list` | Reads what's open, parked and recently answered, at the start of a conversation and after compaction or `/clear` |
 | `decisions_answer` | Records an answer you gave in the chat, with your message quoted, and marks it sent so it never goes twice |
 | `decisions_session` | Writes the session's title, summary, now line, plan and links for the Session page |
+| `decisions_search` | Finds decisions from every session in this repository (or another, or all of them) by words, group or state, so an earlier answer isn't asked again. Read-only, and a subagent can use it too |
+| `decisions_get` | Reads one decision in full from any session; another session's is read-only |
+| `decisions_related` | Lists what a decision depends on, what depends on it, what it superseded or was superseded by, its group and decisions that share a source |
 
 Claude's AskUserQuestion goes to the pane too: its questions become decisions there.
 
 ## How decisions are stored
 
-Under `~/.claude/decisions/<repository>/`, one JSON file per decision with its whole discussion and every earlier version, stamped with the session that added it. The folder is worked out from the repository's git folder, so every worktree of a repository shares the folder. The pane, the status line and Claude's `decisions_list` show only the current session's decisions; the files stay after compaction, `/clear` and new sessions. Each session's record for the Session page sits beside them as `session-<session id>.json`. Outside a git repository the folder is keyed by the working folder instead. Delete a repository's folder to start again.
+Under `~/.claude/decisions/<repository>/`, one JSON file per decision with its whole discussion and every earlier version, stamped with the session that added it. The folder is worked out from the repository's git folder, so every worktree of a repository shares the folder. The pane, the status line and Claude's `decisions_list` show only the current session's decisions; the files stay after compaction, `/clear` and new sessions. Each session's record for the Session page sits beside them as `session-<session id>.json`. Each Claude Code process remembers the files it has read and reads one again only when its size or modified time changes, so a large folder doesn't slow the pane down. Outside a git repository the folder is keyed by the working folder instead. Delete a repository's folder to start again.
 
 ## Limitations
 

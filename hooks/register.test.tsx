@@ -5,6 +5,7 @@ import { tabsFor } from './pane/list'
 import { ringTarget } from './pane/render'
 import { NUDGE } from './integrate'
 import { ADD_TOOL, LIST_TOOL, UPDATE_TOOL } from './tool'
+import { GET_TOOL, RELATED_TOOL, SEARCH_TOOL } from './search'
 import { focusKeyName } from './focus-key'
 import { REFRESH_PROMPT } from './pane/session-tab'
 
@@ -157,7 +158,7 @@ test('session.start registers /decisions and both tools and sets the status line
   const seen = engine(on)
   await start($)
   expect(seen.commands).toContain('decisions')
-  expect(seen.tools).toEqual(['decisions_add', 'decisions_list', 'decisions_update', 'decisions_answer', 'decisions_session'])
+  expect(seen.tools).toEqual(['decisions_add', 'decisions_list', 'decisions_update', 'decisions_answer', 'decisions_session', 'decisions_search', 'decisions_get', 'decisions_related'])
   expect(seen.statuses.at(-1)).toBeUndefined()
   expect(seen.statuses).toHaveLength(1)
 })
@@ -1269,4 +1270,14 @@ test('a /clear while a refresh is out drops it, so the page does not stay on ask
   const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect(await again.find({ type: 'Text', text: '✻ asked Claude to refresh' })).toBeUndefined()
   await again.unmount()
+})
+
+test('the search tools answer through the engine, a subagent\'s call too', async ($, on) => {
+  engine(on)
+  await start($)
+  await $.tool.call({ tool: ADD_TOOL, ...GOOD })
+  const found = await $.tool.call({ tool: SEARCH_TOOL, text: GOOD.title, agentId: 'agent-1' } as any)
+  expect(JSON.stringify(found)).toMatch(/d1 open/)
+  expect(JSON.stringify(await $.tool.call({ tool: GET_TOOL, id: 'd1' } as any))).toMatch(/d1, this session/)
+  expect(JSON.stringify(await $.tool.call({ tool: RELATED_TOOL, id: 'd1' } as any))).toMatch(/Nothing is linked to d1/)
 })

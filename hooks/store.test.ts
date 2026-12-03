@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { create, isThisSession, readAll, readOne, repoKey, storeDir, write } from './store'
+import { create, isThisSession, readAll, readEvery, readOne, repoKey, storeDir, write } from './store'
 import type { StoreCtx } from './store'
 
 type Fake = { files: Map<string, string>; ctx: StoreCtx }
@@ -225,4 +225,145 @@ test('isThisSession refuses a decision with no session or an empty one', () => {
   expect(isThisSession({ session: 'a' }, 'a')).toBe(true)
   expect(isThisSession({}, 'a')).toBe(false)
   expect(isThisSession({ session: '' }, '')).toBe(false)
+})
+
+/** A store whose listing gives each file's size and time, as the engine's does, and counts what is read and listed. */
+function timed(home: string) {
+  const files = new Map<string, { text: string; mtimeMs: number }>()
+  const reads: string[] = []
+  let lists = 0
+  let clock = 1000
+  let session = 'session-1'
+  const ctx: StoreCtx = {
+    env: { get: async () => home },
+    session: { cwd: async () => '/work/timed', id: async () => session },
+    process: { run: async () => ({ exitCode: 0, stdout: '/work/timed/.git\n' }) },
+    fs: {
+      read: async (path: string) => {
+        reads.push(path.split('/').pop()!)
+        const file = files.get(path)
+        if (!file) {
+          throw new Error('ENOENT')
+        }
+        return file.text
+      },
+      write: async (path: string, text: string) => void files.set(path, { text, mtimeMs: clock }),
+      exists: async (path: string) => files.has(path),
+      list: async (dir: string) => {
+        lists += 1
+        await Promise.resolve()
+        return [...files.entries()]
+          .filter(([p]) => p.startsWith(dir + '/'))
+          .map(([p, f]) => ({ name: p.slice(dir.length + 1), kind: 'file', size: f.text.length, mtimeMs: f.mtimeMs, isLink: false }))
+      },
+    },
+  }
+
+  return {
+    ctx,
+    files,
+    reads,
+    lists: () => lists,
+    tick: () => void (clock += 1),
+    as: (id: string) => void (session = id),
+    /** Changes a file the way another session would: new text, a new time. */
+    poke: (path: string, text: string) => {
+      clock += 1
+      files.set(path, { text, mtimeMs: clock })
+    },
+  }
+}
+
+test('a second read with nothing changed reads no file again', async () => {
+  const s = timed('/home/cache-1')
+  await create(s.ctx, INPUT)
+  await create(s.ctx, INPUT)
+  await readAll(s.ctx)
+  s.reads.length = 0
+  const { decisions } = await readAll(s.ctx)
+  expect(decisions.map(d => d.id)).toEqual(['d1', 'd2'])
+  expect(s.reads).toEqual([])
+})
+
+test('a file another session changed is read again, and only that one', async () => {
+  const s = timed('/home/cache-2')
+  const one = await create(s.ctx, INPUT)
+  await create(s.ctx, INPUT)
+  await readAll(s.ctx)
+  s.reads.length = 0
+  const dir = await storeDir(s.ctx)
+  s.poke(`${dir}/d1.json`, JSON.stringify({ ...one, state: 'ready' }))
+  const { decisions } = await readAll(s.ctx)
+  expect(decisions.find(d => d.id === 'd1')?.state).toBe('ready')
+  expect(s.reads).toEqual(['d1.json'])
+})
+
+test('this process writing a file is seen by the next read, even within the same moment', async () => {
+  const s = timed('/home/cache-3')
+  const one = await create(s.ctx, INPUT)
+  await readAll(s.ctx)
+  await write(s.ctx, { ...one, state: 'parked' })
+  expect((await readAll(s.ctx)).decisions[0]?.state).toBe('parked')
+})
+
+test('a file that is not JSON is counted on every read until it changes', async () => {
+  const s = timed('/home/cache-4')
+  await create(s.ctx, INPUT)
+  const dir = await storeDir(s.ctx)
+  s.poke(`${dir}/d5.json`, '{half')
+  expect((await readAll(s.ctx)).unreadable).toBe(1)
+  expect((await readAll(s.ctx)).unreadable).toBe(1)
+  s.poke(`${dir}/d5.json`, JSON.stringify({ ...INPUT, id: 'd5', number: 5, session: 'session-1', state: 'open', section: 'needs-you', thread: [], revisions: [], createdAt: 'a', updatedAt: 'a', version: 1 }))
+  const after = await readAll(s.ctx)
+  expect(after.unreadable).toBe(0)
+  expect(after.decisions.map(d => d.id)).toEqual(['d1', 'd5'])
+})
+
+test('reads that start together list the folder once', async () => {
+  const s = timed('/home/cache-5')
+  await create(s.ctx, INPUT)
+  await readAll(s.ctx)
+  const before = s.lists()
+  await Promise.all([readAll(s.ctx), readAll(s.ctx), readEvery(s.ctx)])
+  expect(s.lists() - before).toBe(1)
+})
+
+test('a deleted file drops out, and every session reads from the one cache', async () => {
+  const s = timed('/home/cache-6')
+  await create(s.ctx, INPUT)
+  s.as('session-2')
+  await create(s.ctx, INPUT)
+  expect((await readEvery(s.ctx)).map(d => d.id)).toEqual(['d1', 'd2'])
+  expect((await readAll(s.ctx)).decisions.map(d => d.id)).toEqual(['d2'])
+  const dir = await storeDir(s.ctx)
+  s.files.delete(`${dir}/d1.json`)
+  expect((await readEvery(s.ctx)).map(d => d.id)).toEqual(['d2'])
+})
+
+test('sorting what a read returns leaves the next read as it was', async () => {
+  const s = timed('/home/cache-7')
+  await create(s.ctx, INPUT)
+  await create(s.ctx, INPUT)
+  const first = await readEvery(s.ctx)
+  first.reverse()
+  expect((await readEvery(s.ctx)).map(d => d.id)).toEqual(['d1', 'd2'])
+})
+
+test('adding checks it kept its number: a clash with another session moves on and leaves theirs alone', async () => {
+  const s = timed('/home/cache-8')
+  const dir = await storeDir(s.ctx)
+  const real = s.ctx.fs.write
+  let clashed = false
+  // Another session writes d1 just after this one does, before the read-back.
+  s.ctx.fs.write = async (path: string, text: string) => {
+    await real(path, text)
+    if (!clashed && path.endsWith('/d1.json')) {
+      clashed = true
+      s.poke(path, JSON.stringify({ ...JSON.parse(text), session: 'other', createdAt: 'other-time' }))
+    }
+  }
+  const made = await create(s.ctx, INPUT)
+  expect(made.id).toBe('d2')
+  expect(JSON.parse(s.files.get(`${dir}/d1.json`)!.text).session).toBe('other')
+  expect(JSON.parse(s.files.get(`${dir}/d2.json`)!.text).session).toBe('session-1')
 })

@@ -77,6 +77,10 @@ export type Decision = {
   dependsOn: string[]
   /** What cannot go on until this is answered, in words. */
   blocks?: string
+  /** The id of an earlier decision of this session that this one replaces (spec 11). */
+  supersedes?: string
+  /** On a superseded decision: the id of the one that replaced it. */
+  supersededBy?: string
   /** "For you to do": something the person does themselves. Kind is go-ahead; the options are Done and Can't do it. */
   isTask?: boolean
   /** Set when a decision this one depends on changed its answer. Shown only while this decision is open or live. */
@@ -110,7 +114,8 @@ export type StoreCtx = {
     read: (path: string) => Promise<any>
     write: (path: string, text: string) => Promise<void>
     exists: (path: string) => Promise<boolean>
-    list: (path: string) => Promise<{ name: string }[]>
+    /** The engine's listing also gives each file's `size` and `mtimeMs`; a fake may leave them out. */
+    list: (path: string) => Promise<{ name: string; size?: number; mtimeMs?: number }[]>
   }
 }
 
@@ -173,46 +178,99 @@ async function names($: StoreCtx, dir: string): Promise<string[]> {
   }
 }
 
+type Cached = { size: number; mtimeMs: number; decision?: Decision }
+
+/** Each decision file this process has read, with the size and time it had then; no `decision` when it didn't parse. */
+const cached = new Map<string, Cached>()
+/** A read of a folder that is running, so reads that start meanwhile share it. */
+const running = new Map<string, Promise<{ decisions: Decision[]; unreadable: number }>>()
+
+/**
+ * Every decision in a folder, and how many files couldn't be read. A file is read again only when the listing
+ * gives it a size or time other than the one cached. A listing without them, or with 0 (the engine's answer for
+ * anything but a regular file, and what the test fakes give), means read it every time.
+ */
+function readFolder($: StoreCtx, dir: string): Promise<{ decisions: Decision[]; unreadable: number }> {
+  const inFlight = running.get(dir)
+  if (inFlight) {
+    return inFlight
+  }
+  const run = scan($, dir).finally(() => {
+    if (running.get(dir) === run) {
+      running.delete(dir)
+    }
+  })
+  running.set(dir, run)
+
+  return run
+}
+
+async function scan($: StoreCtx, dir: string): Promise<{ decisions: Decision[]; unreadable: number }> {
+  let entries: { name: string; size?: number; mtimeMs?: number }[]
+  try {
+    entries = await $.fs.list(dir)
+  } catch {
+    return { decisions: [], unreadable: 0 }
+  }
+  const files = entries.filter(entry => /^d\d+\.json$/.test(entry.name))
+  const present = new Set<string>()
+  const found = await Promise.all(
+    files.map(async (entry): Promise<Cached> => {
+      const path = `${dir}/${entry.name}`
+      present.add(path)
+      const isKnown = (entry.mtimeMs ?? 0) > 0 && (entry.size ?? 0) > 0
+      const hit = cached.get(path)
+      if (isKnown && hit && hit.mtimeMs === entry.mtimeMs && hit.size === entry.size) {
+        return hit
+      }
+      const fresh: Cached = { size: entry.size ?? -1, mtimeMs: entry.mtimeMs ?? -1 }
+      try {
+        fresh.decision = JSON.parse(await $.fs.read(path)) as Decision
+      } catch {
+        // Counted as unreadable until the file changes.
+      }
+      if (isKnown) {
+        cached.set(path, fresh)
+      } else {
+        cached.delete(path)
+      }
+
+      return fresh
+    }),
+  )
+  for (const path of cached.keys()) {
+    if (path.startsWith(`${dir}/`) && !present.has(path)) {
+      cached.delete(path)
+    }
+  }
+  const decisions = found.flatMap(f => (f.decision ? [f.decision] : []))
+
+  return { decisions, unreadable: found.length - decisions.length }
+}
+
+/** This process changed a file: forget what was cached for it, and any read that may have missed it. */
+function forget(dir: string, path: string): void {
+  cached.delete(path)
+  running.delete(dir)
+}
+
 /** This session's decisions, oldest first, and how many files couldn't be read. Other sessions' decisions, and ones stored with no session, are left out. */
 export async function readAll($: StoreCtx): Promise<{ decisions: Decision[]; unreadable: number }> {
   const dir = await storeDir($)
   const session = await $.session.id()
-  const decisions: Decision[] = []
-  let unreadable = 0
+  const { decisions, unreadable } = await readFolder($, dir)
 
-  for (const name of await names($, dir)) {
-    if (!/^d\d+\.json$/.test(name)) {
-      continue
-    }
-    try {
-      const d = JSON.parse(await $.fs.read(`${dir}/${name}`)) as Decision
-      if (isThisSession(d, session)) {
-        decisions.push(d)
-      }
-    } catch {
-      unreadable += 1
-    }
-  }
-
-  return { decisions: decisions.sort((a, b) => a.number - b.number), unreadable }
+  return { decisions: decisions.filter(d => isThisSession(d, session)).sort((a, b) => a.number - b.number), unreadable }
 }
 
 /** Every decision in this repository's store, whichever session added it, oldest first. */
 export async function readEvery($: StoreCtx): Promise<Decision[]> {
-  const dir = await storeDir($)
-  const decisions: Decision[] = []
-  for (const name of await names($, dir)) {
-    if (!/^d\d+\.json$/.test(name)) {
-      continue
-    }
-    try {
-      decisions.push(JSON.parse(await $.fs.read(`${dir}/${name}`)) as Decision)
-    } catch {
-      // An unreadable file is counted by readAll; here it is left out.
-    }
-  }
+  return readEveryIn($, await storeDir($))
+}
 
-  return decisions.sort((a, b) => a.number - b.number)
+/** Every decision in a store folder, oldest first: this repository's or, for search, another's. */
+export async function readEveryIn($: StoreCtx, dir: string): Promise<Decision[]> {
+  return [...(await readFolder($, dir)).decisions].sort((a, b) => a.number - b.number)
 }
 
 /** One of this session's decisions by id; undefined for another session's, or one that can't be read. */
@@ -229,10 +287,24 @@ export async function readOne($: StoreCtx, id: string): Promise<Decision | undef
 /** Replaces a decision's file, stamping `updatedAt`. */
 export async function write($: StoreCtx, decision: Decision): Promise<void> {
   const stamped = { ...decision, updatedAt: new Date().toISOString() }
-  await $.fs.write(fileOf(await storeDir($), decision.id), JSON.stringify(stamped, null, 2))
+  const dir = await storeDir($)
+  const path = fileOf(dir, decision.id)
+  forget(dir, path)
+  await $.fs.write(path, JSON.stringify(stamped, null, 2))
+  forget(dir, path)
 }
 
 let queue: Promise<unknown> = Promise.resolve()
+
+async function isOurs($: StoreCtx, path: string, decision: Decision): Promise<boolean> {
+  try {
+    const back = JSON.parse(await $.fs.read(path)) as Partial<Decision>
+
+    return back.session === decision.session && back.createdAt === decision.createdAt
+  } catch {
+    return true
+  }
+}
 
 /** Allocates the next id and writes the decision; adds in one session run one at a time. */
 export function create($: StoreCtx, input: NewDecision, section: Section = 'needs-you'): Promise<Decision> {
@@ -266,7 +338,15 @@ async function allocate($: StoreCtx, input: NewDecision, section: Section): Prom
       createdAt: now,
       updatedAt: now,
     }
-    await $.fs.write(fileOf(dir, id), JSON.stringify(decision, null, 2))
+    const path = fileOf(dir, id)
+    forget(dir, path)
+    await $.fs.write(path, JSON.stringify(decision, null, 2))
+    forget(dir, path)
+    // No exclusive create in the engine: another session may have written this number too. Reading it back catches
+    // a clash whenever their write landed first; theirs is left alone and this one takes the next number.
+    if (!(await isOurs($, path, decision))) {
+      continue
+    }
 
     return decision
   }
