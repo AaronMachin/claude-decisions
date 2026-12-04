@@ -1,5 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
+import { setStandingDown } from './stand-down'
+
 import { PANE_ID, INITIAL_VIEW } from './pane/decision'
 import { tabsFor } from './pane/list'
 import { ringTarget } from './pane/render'
@@ -25,9 +27,21 @@ type Seen = {
 }
 
 /** Answers everything the plugin asks of the engine, from memory. */
-function engine(on: On, options: { failSubmit?: boolean } = {}): Seen {
+function engine(on: On, options: { failSubmit?: boolean; env?: Record<string, string>; envThrows?: boolean } = {}): Seen {
   const seen: Seen = { files: new Map(), statuses: [], opened: [], closed: [], submitted: [], tools: [], commands: [], focused: [], session: 'session-1' }
-  on('env.get', () => ({ value: '/home/test' }))
+  on('env.get', (_: any, e: any) => {
+    if (options.envThrows) {
+      throw new Error('env withheld')
+    }
+    return { value: options.env ? options.env[e.name as string] : String(e.name).startsWith('INOUT_') ? undefined : '/home/test' }
+  })
+  // A folder is whatever has files under it; a path with nothing there rejects, as a missing or broken link does.
+  on('fs.stat', (_: any, e: any) => {
+    if (![...seen.files.keys()].some(k => k === e.path || k.startsWith(e.path + '/'))) {
+      throw new Error('stat failed: ENOENT')
+    }
+    return { value: { kind: 'dir', size: 0, mtimeMs: 0, isLink: false, version: '1' } }
+  })
   on('session.cwd', () => ({ value: '/work/pantry' }))
   on('session.id', () => ({ value: seen.session }))
   on('process.run', () => ({
@@ -1280,4 +1294,66 @@ test('the search tools answer through the engine, a subagent\'s call too', async
   expect(JSON.stringify(found)).toMatch(/d1 open/)
   expect(JSON.stringify(await $.tool.call({ tool: GET_TOOL, id: 'd1' } as any))).toMatch(/d1, this session/)
   expect(JSON.stringify(await $.tool.call({ tool: RELATED_TOOL, id: 'd1' } as any))).toMatch(/Nothing is linked to d1/)
+})
+
+const INOUT = { INOUT_TAB_ID: '3', HOME: '/home/test' }
+const PLUGIN = '/home/test/.local/share/inout/plugins/decisions'
+
+test('inside an InOut tab with the plugin installed, no tools or command are registered and nothing is drawn', async ($, on) => {
+  const seen = engine(on, { env: INOUT })
+  seen.files.set(`${PLUGIN}/manifest.json`, '{}')
+  await start($)
+  expect(seen.tools).toEqual([])
+  expect(seen.commands).toEqual([])
+  expect(seen.statuses).toEqual([])
+})
+
+test('standing down, a decisions tool refuses and points at the InOut tool, and writes nothing', async ($, on) => {
+  const seen = engine(on, { env: INOUT })
+  seen.files.set(`${PLUGIN}/manifest.json`, '{}')
+  await start($)
+  const before = seen.files.size
+  const answer = await $.tool.call({ tool: ADD_TOOL, ...GOOD })
+  expect(JSON.stringify(answer)).toContain('Inside InOut the decisions plugin handles this: use mcp__inout__decisions_add.')
+  expect(seen.files.size).toBe(before)
+  expect(seen.opened).toEqual([])
+})
+
+test('standing down, the read tools refuse too, so an answer is only read through InOut', async ($, on) => {
+  const seen = engine(on, { env: INOUT })
+  seen.files.set(`${PLUGIN}/manifest.json`, '{}')
+  await start($)
+  expect(JSON.stringify(await $.tool.call({ tool: GET_TOOL, id: 'd1' } as any))).toContain('use mcp__inout__decisions_get.')
+  expect(JSON.stringify(await $.tool.call({ tool: SEARCH_TOOL, text: 'x' } as any))).toContain('use mcp__inout__decisions_list')
+})
+
+test('the same session without the plugin folder works as on main', async ($, on) => {
+  const seen = engine(on, { env: INOUT })
+  await start($)
+  expect(seen.commands).toEqual(['decisions'])
+  expect(seen.tools).toEqual(['decisions_add', 'decisions_list', 'decisions_update', 'decisions_answer', 'decisions_session', 'decisions_search', 'decisions_get', 'decisions_related'])
+  const answer = await $.tool.call({ tool: ADD_TOOL, ...GOOD })
+  expect(JSON.stringify(answer)).toContain('Added d1 to the pane.')
+  expect(seen.opened.length).toBe(1)
+})
+
+test('a plugin folder that cannot be statted (a broken link) does not stand the mod down', async ($, on) => {
+  const seen = engine(on, { env: INOUT })
+  await start($)
+  expect(seen.commands).toEqual(['decisions'])
+})
+
+test('a $.env that throws does not stand the mod down', async ($, on) => {
+  const seen = engine(on, { envThrows: true })
+  await start($)
+  expect(seen.commands).toEqual(['decisions'])
+})
+
+test('the flag is reset by each session start, so a session outside InOut after one inside works', async ($, on) => {
+  const seen = engine(on)
+  setStandingDown(true)
+  await start($)
+  expect(seen.commands).toEqual(['decisions'])
+  const answer = await $.tool.call({ tool: ADD_TOOL, ...GOOD })
+  expect(JSON.stringify(answer)).toContain('Added d1 to the pane.')
 })

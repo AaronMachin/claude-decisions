@@ -10,6 +10,7 @@ import { configure, onTurnComplete, onTurnStart } from './discuss'
 import { addContextBlock, addRulesSection, answerAskUserQuestion, noteAtSessionStart, noteOnSubmit, nudgeAfterTurn, onCompact, refuseSubagent } from './integrate'
 import { PANE_ID, dropWanted, isLanding, readView } from './pane/decision'
 import { startProblem } from './problem'
+import { isStandingDown, refusal, setStandingDown, standingDown } from './stand-down'
 import { dropRefresh } from './pane/session-tab'
 import { SESSION_TOOL, addCapturedLinks, captureLinks, carryOver, sessionTool } from './session'
 import { READ_TOOLS, readTool } from './search'
@@ -46,7 +47,13 @@ export const register: Register = (on, options) => {
   configure(options)
   configureFocusKey((options as { focusKey?: unknown } | undefined)?.focusKey)
 
+  // The one hook that always runs: it works out, each session, whether to stand down. Every other hook passes the event on while it is set.
   on('session.start', async ($, e, next) => {
+    const standing = await standingDown($)
+    setStandingDown(standing)
+    if (standing) {
+      return next(e)
+    }
     await $.command.register({ name: 'decisions', description: 'Open the decisions pane' })
     await registerTools($)
     await refreshStatus($).catch(() => undefined)
@@ -59,9 +66,12 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('command.run', { command: 'decisions' }, $ => openFocused($))
+  on('command.run', { command: 'decisions' }, ($, e, next) => (isStandingDown() ? next(e) : openFocused($)))
 
   on('tool.call', { tool: ADD_TOOL }, async ($, e) => {
+    if (isStandingDown()) {
+      return refusal(ADD_TOOL)
+    }
     const refused = refuseSubagent(e)
     if (refused) {
       return refused
@@ -74,13 +84,16 @@ export const register: Register = (on, options) => {
     return answer
   }).catch(() => ({ deny: 'decisions_add failed: the decisions could not be read or written. Say so in chat instead of retrying.' }))
 
-  on('tool.call', { tool: LIST_TOOL }, $ => listDecisions($)).catch(() => ({ deny: 'decisions_list failed: the decisions could not be read.' }))
+  on('tool.call', { tool: LIST_TOOL }, $ => (isStandingDown() ? refusal(LIST_TOOL) : listDecisions($))).catch(() => ({ deny: 'decisions_list failed: the decisions could not be read.' }))
 
   // Read-only, so a subagent may search too (spec 11). One matcher for the three: the API's own list of tool names
   // is written when the mod loads, so it can lag behind tools the mod has just added.
-  on('tool.call', { tool: READ_TOOLS }, ($, e) => readTool($, e as any)).catch(() => ({ deny: 'The decisions could not be read.' }))
+  on('tool.call', { tool: READ_TOOLS }, ($, e) => (isStandingDown() ? refusal((e as any).tool) : readTool($, e as any))).catch(() => ({ deny: 'The decisions could not be read.' }))
 
   on('tool.call', { tool: UPDATE_TOOL }, async ($, e) => {
+    if (isStandingDown()) {
+      return refusal(UPDATE_TOOL)
+    }
     const refused = refuseSubagent(e)
     if (refused) {
       return refused
@@ -94,6 +107,9 @@ export const register: Register = (on, options) => {
   }).catch(() => ({ deny: 'decisions_update failed: the decision could not be read or written. Say so in chat instead of retrying.' }))
 
   on('tool.call', { tool: ANSWER_TOOL }, async ($, e) => {
+    if (isStandingDown()) {
+      return refusal(ANSWER_TOOL)
+    }
     const refused = refuseSubagent(e)
     if (refused) {
       return refused
@@ -108,6 +124,9 @@ export const register: Register = (on, options) => {
 
   // A decisions_session call redraws the pane but never opens it (my call): writing a summary is no reason to push it open.
   on('tool.call', { tool: SESSION_TOOL }, async ($, e) => {
+    if (isStandingDown()) {
+      return refusal(SESSION_TOOL)
+    }
     const refused = refuseSubagent(e)
     if (refused) {
       return refused
@@ -122,6 +141,9 @@ export const register: Register = (on, options) => {
 
   // Links the session made (row 253): a published artifact, a pull request from gh pr create. Subagents' calls count too.
   on('tool.call', { tool: 'Artifact' }, async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     const done = await next(e)
     if (await addCapturedLinks($, captureLinks('Artifact', e, done)).catch(() => false)) {
       await changed($).catch(() => undefined)
@@ -131,6 +153,9 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     const done = await next(e)
     if (await addCapturedLinks($, captureLinks('Bash', e, done)).catch(() => false)) {
       await changed($).catch(() => undefined)
@@ -139,7 +164,10 @@ export const register: Register = (on, options) => {
     return done
   })
 
-  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     const refused = refuseSubagent(e)
     if (refused) {
       return refused
@@ -152,26 +180,35 @@ export const register: Register = (on, options) => {
     return answer
   }).catch(() => ({ deny: 'The decisions pane could not be written. Ask in chat this once.' }))
 
-  on('prompt.compose', async ($, e, next) => addRulesSection(await next(e)))
+  on('prompt.compose', async ($, e, next) => (isStandingDown() ? next(e) : addRulesSection(await next(e))))
 
   on('prompt.context', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     const context = await next(e)
 
     return addContextBlock($, context).catch(() => context)
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     await noteOnSubmit($).catch(() => undefined)
 
     return next(e)
   })
 
-  on('session.compact', (_$, e, next) => onCompact(e, next))
+  on('session.compact', (_$, e, next) => (isStandingDown() ? next(e) : onCompact(e, next)))
 
   // After /clear (or an in-process /resume) the process goes on under a new session id, which has no decisions of its own yet,
   // and no session.start fires: redraw once the new id is in place so the pane and status line follow.
   // The session record follows the new id too (my call), so the Session page keeps showing the same work.
   on('session.end', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     const from = await $.session.id().catch(() => undefined)
     const done = await next(e)
     if (e.reason === 'clear' || e.reason === 'resume') {
@@ -191,6 +228,9 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.start', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     if ((e as { agentId?: string }).agentId === undefined) {
       void adoptFromConversation($)
     }
@@ -199,6 +239,9 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     const done = await onTurnComplete($, e, next)
     await nudgeAfterTurn($, e).catch(() => undefined)
 
@@ -207,6 +250,9 @@ export const register: Register = (on, options) => {
 
   // An arrow on a long decision or list scrolled the pane, or lost the ring, instead of moving between options or rows (rows 293, 296).
   on('ui.scroll', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     if (e.requestId !== PANE_ID) {
       return next(e)
     }
@@ -228,6 +274,9 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.focus', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     if (e.requestId !== PANE_ID) {
       return next(e)
     }
@@ -263,6 +312,9 @@ export const register: Register = (on, options) => {
 
   // A field opened again after the pane closes takes the saved draft (row 299).
   on('ui.close', async ($, e, next) => {
+    if (isStandingDown()) {
+      return next(e)
+    }
     if (e.id === PANE_ID) {
       forgetFields()
     }
@@ -270,7 +322,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE_ID }, ($, e) => renderPane($, e))
+  on('ui.render', { component: 'Pane', requestId: PANE_ID }, ($, e, next) => (isStandingDown() ? next(e) : renderPane($, e)))
 
-  on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => renderBand($, e, next))
+  on('ui.render', { component: 'AbovePrompt' }, ($, e, next) => (isStandingDown() ? next(e) : renderBand($, e, next)))
 }

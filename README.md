@@ -150,6 +150,10 @@ Claude's AskUserQuestion goes to the pane too: its questions become decisions th
 
 Under `~/.claude/decisions/<repository>/`, one JSON file per decision with its whole discussion and every earlier version, stamped with the session that added it. The folder is worked out from the repository's git folder, so every worktree of a repository shares the folder. The pane, the status line and Claude's `decisions_list` show only the current session's decisions; the files stay after compaction, `/clear` and new sessions. Each session's record for the Session page sits beside them as `session-<session id>.json`. Each Claude Code process remembers the files it has read and reads one again only when its size or modified time changes, so a large folder doesn't slow the pane down. Outside a git repository the folder is keyed by the working folder instead. Delete a repository's folder to start again.
 
+## Inside InOut
+
+Inside an InOut tab, with InOut's decisions plugin installed, the mod stands down: it adds no tools or `/decisions`, draws no pane, band or status line, and its hooks pass everything through, so the two don't both draw a pane. InOut's plugin reads the same decision files, so nothing you added before is lost. Outside InOut, or without the plugin, the mod works as above.
+
 ## Limitations
 
 - **A half-typed prompt and the pane's keys.** With a draft in the prompt, `/decisions` hands the draft back and leaves the pane without keys. Use the focus key (`ctrl+x tab` unless you moved it) instead: it takes you into the pane and keeps the draft, and `esc` brings you back to it. Don't stash the draft with `ctrl+s` to get round this: the stash comes back after `/decisions`, and the next `enter` sends it to Claude.
